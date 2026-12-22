@@ -42,6 +42,7 @@
     <div class="row">
       <button id="go">Transcribir</button>
       <button id="stop" disabled>Detener</button>
+      <button id="pre">Descargar modelo ahora</button>
     </div>
   </div>
 
@@ -61,7 +62,7 @@
 <script id="worker" type="text/js-worker">
 import { pipeline } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.5";
 let asr, loaded;
-const progress_callback = p => { if (p.status === "progress" && p.file.endsWith(".onnx")) postMessage({ type: "load", value: p.progress / 100 }); };
+const progress_callback = p => { if (p.status === "progress" && p.file.endsWith(".onnx")) postMessage({ type: "load", file: p.file, loaded: p.loaded, total: p.total }); };
 async function load(model) {
   if (loaded === model) return;
   if (asr) await asr.dispose();
@@ -101,11 +102,27 @@ function ask(message, transfer) {
   });
 }
 
+let download = { files: {}, start: 0 };
+
+// El modelo son varios archivos: se suman para mostrar un solo avance.
+function showDownload({ file, loaded, total }) {
+  download.start ||= Date.now();
+  download.files[file] = { loaded, total };
+  const all = Object.values(download.files);
+  const done = all.reduce((s, f) => s + f.loaded, 0), size = all.reduce((s, f) => s + f.total, 0);
+  const secs = (Date.now() - download.start) / 1000;
+  const left = secs > 5 && done < size ? `, faltan unos ${Math.ceil((size - done) / (done / secs) / 60)} min` : "";
+  $("bar").value = done / size;
+  $("status").textContent = done < size
+    ? `Cargando el modelo: ${Math.round(done / 1e6)} de ${Math.round(size / 1e6)} MB${left}. La descarga es solo la primera vez.`
+    : "Preparando el modelo…";
+}
+
 function newWorker() {
   const url = URL.createObjectURL(new Blob([$("worker").textContent], { type: "text/javascript" }));
   worker = new Worker(url, { type: "module" });
   worker.onmessage = ({ data }) => {
-    if (data.type === "load") { $("status").textContent = "Descargando el modelo (solo la primera vez)…"; $("bar").value = data.value; return; }
+    if (data.type === "load") { showDownload(data); return; }
     data.type === "error" ? pending.reject(new Error(data.message)) : pending.resolve(data);
   };
   worker.onerror = () => pending.reject(new Error("No se pudo cargar el motor de transcripción. Revisá la conexión."));
@@ -144,7 +161,7 @@ function split(audio) {
 
 const clock = s => [s / 3600, s / 60 % 60, s % 60].map(n => String(Math.floor(n)).padStart(2, "0")).join(":");
 const buttons = busy => {
-  $("go").disabled = $("files").disabled = $("model").disabled = busy;
+  $("go").disabled = $("pre").disabled = $("files").disabled = $("model").disabled = busy;
   $("stop").disabled = !busy;
   $("save").disabled = $("copy").disabled = !$("out").value.trim();
 };
@@ -159,6 +176,7 @@ $("go").onclick = async () => {
   try {
     if (!worker) newWorker();
     $("status").textContent = "Preparando el modelo…";
+    download = { files: {}, start: 0 };
     await ask({ type: "load", model: $("model").value });
     for (const [n, file] of files.entries()) {
       if (cancel) break;
@@ -181,6 +199,24 @@ $("go").onclick = async () => {
       }
     }
     $("status").textContent = cancel ? "Detenido. Quedó lo transcripto hasta acá." : "Listo. Revisá el texto, descargalo y andá a generar la minuta.";
+  } catch (e) {
+    $("status").textContent = "Error: " + e.message;
+    worker?.terminate();
+    worker = null;
+  }
+  buttons(false);
+};
+
+$("pre").onclick = async () => {
+  buttons(true);
+  $("stop").disabled = true;
+  try {
+    if (!worker) newWorker();
+    $("status").textContent = "Preparando el modelo…";
+    download = { files: {}, start: 0 };
+    await ask({ type: "load", model: $("model").value });
+    $("bar").value = 1;
+    $("status").textContent = "Modelo listo. Queda guardado en este navegador para las próximas veces.";
   } catch (e) {
     $("status").textContent = "Error: " + e.message;
     worker?.terminate();
