@@ -74,7 +74,7 @@ async function load(model) {
       ? await pipeline("automatic-speech-recognition", model, { device: "webgpu", dtype: { encoder_model: "fp32", decoder_model_merged: "q4" }, progress_callback })
       : await wasm();
   } catch (e) {
-    if (!gpu) throw e;
+    if (!gpu || /fetch|network/i.test(String(e))) throw e;
     asr = await wasm();
   }
   loaded = model;
@@ -132,11 +132,12 @@ async function decode(file) {
   const ctx = new AudioContext({ sampleRate: RATE });
   try {
     const buf = await ctx.decodeAudioData(await file.arrayBuffer());
-    const mono = new Float32Array(buf.length);
-    for (let c = 0; c < buf.numberOfChannels; c++) {
+    const mono = buf.getChannelData(0), channels = buf.numberOfChannels;
+    for (let c = 1; c < channels; c++) {
       const d = buf.getChannelData(c);
-      for (let i = 0; i < d.length; i++) mono[i] += d[i] / buf.numberOfChannels;
+      for (let i = 0; i < d.length; i++) mono[i] += d[i];
     }
+    if (channels > 1) for (let i = 0; i < mono.length; i++) mono[i] /= channels;
     return mono;
   } finally { ctx.close(); }
 }
@@ -160,6 +161,10 @@ function split(audio) {
 }
 
 const clock = s => [s / 3600, s / 60 % 60, s % 60].map(n => String(Math.floor(n)).padStart(2, "0")).join(":");
+const keep = () => { try { localStorage.transcripcion = $("out").value; } catch {} };
+let lock;
+const awake = async () => { lock = await navigator.wakeLock?.request("screen").catch(() => null); };
+const halted = () => { worker?.terminate(); worker = null; };
 const buttons = busy => {
   $("go").disabled = $("pre").disabled = $("files").disabled = $("model").disabled = busy;
   $("stop").disabled = !busy;
@@ -173,6 +178,7 @@ $("go").onclick = async () => {
   cancel = false;
   $("out").value = "";
   buttons(true);
+  awake();
   try {
     if (!worker) newWorker();
     $("status").textContent = "Preparando el modelo…";
@@ -183,7 +189,9 @@ $("go").onclick = async () => {
       $("status").textContent = `Leyendo ${file.name}…`;
       $("bar").value = 0;
       const audio = await decode(file).catch(() => { throw new Error(`No pude leer "${file.name}". Probá convertirlo a MP3 o WAV.`); });
+      if (cancel) break;
       $("out").value += `${n ? "\n" : ""}=== ${file.name} ===\n`;
+      keep();
       const parts = split(audio);
       for (const [i, [a, b]] of parts.entries()) {
         if (cancel) break;
@@ -192,7 +200,7 @@ $("go").onclick = async () => {
         // Whisper inventa texto sobre silencio: esos tramos se saltean.
         if (piece.some(v => Math.abs(v) > 0.01)) {
           const { text } = await ask({ type: "audio", audio: piece }, [piece.buffer]);
-          if (text) $("out").value += `[${clock(a / RATE)}] ${text}\n`;
+          if (text) { $("out").value += `[${clock(a / RATE)}] ${text}\n`; keep(); }
         }
         $("bar").value = (i + 1) / parts.length;
         $("out").scrollTop = $("out").scrollHeight;
@@ -200,16 +208,17 @@ $("go").onclick = async () => {
     }
     $("status").textContent = cancel ? "Detenido. Quedó lo transcripto hasta acá." : "Listo. Revisá el texto, descargalo y andá a generar la minuta.";
   } catch (e) {
-    $("status").textContent = "Error: " + e.message;
-    worker?.terminate();
-    worker = null;
+    $("status").textContent = cancel ? "Detenido. Quedó lo transcripto hasta acá." : "Error: " + e.message;
+    halted();
   }
+  lock?.release();
   buttons(false);
 };
 
 $("pre").onclick = async () => {
+  cancel = false;
   buttons(true);
-  $("stop").disabled = true;
+  awake();
   try {
     if (!worker) newWorker();
     $("status").textContent = "Preparando el modelo…";
@@ -218,15 +227,15 @@ $("pre").onclick = async () => {
     $("bar").value = 1;
     $("status").textContent = "Modelo listo. Queda guardado en este navegador para las próximas veces.";
   } catch (e) {
-    $("status").textContent = "Error: " + e.message;
-    worker?.terminate();
-    worker = null;
+    $("status").textContent = cancel ? "Detenido. Quedó lo transcripto hasta acá." : "Error: " + e.message;
+    halted();
   }
+  lock?.release();
   buttons(false);
 };
 
-$("stop").onclick = () => { cancel = true; $("status").textContent = "Deteniendo al terminar el tramo actual…"; };
-$("out").oninput = () => { $("save").disabled = $("copy").disabled = !$("out").value.trim(); };
+$("stop").onclick = () => { cancel = true; halted(); pending?.reject(new Error("Detenido")); };
+$("out").oninput = () => { keep(); $("save").disabled = $("copy").disabled = !$("out").value.trim(); };
 $("copy").onclick = () => navigator.clipboard.writeText($("out").value).then(() => $("status").textContent = "Copiado.");
 $("save").onclick = () => {
   const a = document.createElement("a");
@@ -235,6 +244,12 @@ $("save").onclick = () => {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 };
+// El celular suele soltar el bloqueo de pantalla al cambiar de app.
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && !$("stop").disabled) awake(); });
+// En celular, el modelo chico evita que la pestaña se quede sin memoria.
+if (matchMedia("(pointer: coarse)").matches) $("model").value = "onnx-community/whisper-base";
+try { $("out").value = localStorage.transcripcion || ""; } catch {}
+buttons(false);
 addEventListener("beforeunload", e => { if ($("out").value.trim()) e.preventDefault(); });
 </script>
 </body>
