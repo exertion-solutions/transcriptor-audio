@@ -37,8 +37,8 @@
     <select id="model">
       <option value="onnx-community/whisper-tiny">Rápida (tiny): solo para probar</option>
       <option value="onnx-community/whisper-base">Media (base)</option>
-      <option value="onnx-community/whisper-small" selected>Buena (small): recomendada</option>
-      <option value="onnx-community/whisper-large-v3-turbo">Máxima (large-v3-turbo)</option>
+      <option value="onnx-community/whisper-small" selected>Buena (small)</option>
+      <option value="onnx-community/whisper-large-v3-turbo">Máxima (large-v3-turbo): recomendada en PC</option>
     </select>
     <p>Cada modelo se descarga una sola vez por navegador. Máxima necesita WebGPU y baja entre 560 y 760 MB.</p>
     <div class="row">
@@ -285,6 +285,10 @@ $("save").onclick = () => {
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && !$("stop").disabled) awake(); });
 // En celular, el modelo chico evita que la pestaña se quede sin memoria.
 if (matchMedia("(pointer: coarse)").matches) $("model").value = "onnx-community/whisper-base";
+// En PC con WebGPU, la calidad Máxima es la predeterminada.
+else navigator.gpu?.requestAdapter().then(a => {
+  if (a && !$("model").disabled && $("model").value.endsWith("small")) $("model").value = "onnx-community/whisper-large-v3-turbo";
+}).catch(() => {});
 $("saved").hidden = !stored().trim();
 buttons(false);
 addEventListener("beforeunload", e => { if ($("out").value.trim()) e.preventDefault(); });
