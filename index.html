@@ -38,7 +38,9 @@
       <option value="onnx-community/whisper-tiny">Rápida (tiny): solo para probar</option>
       <option value="onnx-community/whisper-base">Media (base)</option>
       <option value="onnx-community/whisper-small" selected>Buena (small): recomendada</option>
+      <option value="onnx-community/whisper-large-v3-turbo">Máxima (large-v3-turbo)</option>
     </select>
+    <p>Cada modelo se descarga una sola vez por navegador. Máxima necesita WebGPU y baja entre 560 y 760 MB.</p>
     <div class="row">
       <button id="go">Transcribir</button>
       <button id="stop" disabled>Detener</button>
@@ -46,14 +48,23 @@
     </div>
   </div>
 
+  <div class="card" id="saved" hidden>
+    Hay una transcripción guardada de antes.
+    <div class="row">
+      <button id="recover">Recuperar</button>
+    </div>
+  </div>
+
   <div class="card">
     <div id="status" role="status">Elegí uno o más audios.</div>
     <progress id="bar" max="1" value="0"></progress>
+    <p id="summary"></p>
     <label for="out">Transcripción (podés corregirla)</label>
     <textarea id="out"></textarea>
     <div class="row">
       <button id="save" disabled>Descargar .txt</button>
       <button id="copy" disabled>Copiar</button>
+      <button id="clear">Borrar transcripción</button>
       <a class="btn" id="back" href="https://claude.ai/artifact/K3pTjH1bKT3xaQdcpvxZu8" target="_blank" rel="noopener">Ir a generar la minuta</a>
     </div>
   </div>
@@ -62,19 +73,23 @@
 <script id="worker" type="text/js-worker">
 import { pipeline } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.5";
 let asr, loaded;
-const progress_callback = p => { if (p.status === "progress" && p.file.endsWith(".onnx")) postMessage({ type: "load", file: p.file, loaded: p.loaded, total: p.total }); };
+const progress_callback = p => { if (p.status === "progress" && /\.onnx(_data)?$/.test(p.file)) postMessage({ type: "load", file: p.file, loaded: p.loaded, total: p.total }); };
 async function load(model) {
   if (loaded === model) return;
   if (asr) await asr.dispose();
   loaded = null;
-  const gpu = !!(navigator.gpu && await navigator.gpu.requestAdapter().catch(() => null));
+  const adapter = navigator.gpu && await navigator.gpu.requestAdapter().catch(() => null);
+  const gpu = !!adapter, turbo = model.endsWith("large-v3-turbo");
+  if (turbo && !gpu) throw new Error("La calidad Máxima necesita WebGPU y este navegador no lo tiene disponible. Elegí Buena (small).");
+  const half = turbo && adapter.features.has("shader-f16") ? "q4f16" : "q4";
+  const dtype = turbo ? { encoder_model: half, decoder_model_merged: half } : { encoder_model: "fp32", decoder_model_merged: "q4" };
   const wasm = () => pipeline("automatic-speech-recognition", model, { device: "wasm", dtype: "q8", progress_callback });
   try {
     asr = gpu
-      ? await pipeline("automatic-speech-recognition", model, { device: "webgpu", dtype: { encoder_model: "fp32", decoder_model_merged: "q4" }, progress_callback })
+      ? await pipeline("automatic-speech-recognition", model, { device: "webgpu", dtype, progress_callback })
       : await wasm();
   } catch (e) {
-    if (!gpu || /fetch|network/i.test(String(e))) throw e;
+    if (!gpu || turbo || /fetch|network/i.test(String(e))) throw e;
     asr = await wasm();
   }
   loaded = model;
@@ -82,7 +97,9 @@ async function load(model) {
 onmessage = async ({ data }) => {
   try {
     if (data.type === "load") { await load(data.model); postMessage({ type: "ready" }); return; }
-    const r = await asr(data.audio, { language: "spanish", task: "transcribe", no_repeat_ngram_size: 3 });
+    const options = { language: "spanish", task: "transcribe" };
+    if (data.ngram) options.no_repeat_ngram_size = data.ngram;
+    const r = await asr(data.audio, options);
     postMessage({ type: "text", text: r.text.trim() });
   } catch (e) {
     postMessage({ type: "error", message: String(e.message || e) });
@@ -93,6 +110,8 @@ onmessage = async ({ data }) => {
 <script>
 const $ = id => document.getElementById(id);
 const RATE = 16000;
+// ?ngram=0 desactiva el bloqueo de repeticiones, para comparar.
+const NGRAM = new URLSearchParams(location.search).get("ngram") === "0" ? 0 : 3;
 let worker, cancel = false, pending;
 
 function ask(message, transfer) {
@@ -102,19 +121,21 @@ function ask(message, transfer) {
   });
 }
 
-let download = { files: {}, start: 0 };
+let download;
+const resetDownload = () => download = { files: {}, start: 0, base: 0 };
 
-// El modelo son varios archivos: se suman para mostrar un solo avance.
+// El modelo son dos archivos: el total se muestra recién cuando se conocen ambos tamaños.
 function showDownload({ file, loaded, total }) {
-  download.start ||= Date.now();
   download.files[file] = { loaded, total };
   const all = Object.values(download.files);
+  if (all.length < 2) { $("status").textContent = "Calculando el tamaño del modelo…"; return; }
   const done = all.reduce((s, f) => s + f.loaded, 0), size = all.reduce((s, f) => s + f.total, 0);
-  const secs = (Date.now() - download.start) / 1000;
-  const left = secs > 5 && done < size ? `, faltan unos ${Math.ceil((size - done) / (done / secs) / 60)} min` : "";
+  if (!download.start) { download.start = Date.now(); download.base = done; }
+  const secs = (Date.now() - download.start) / 1000, speed = (done - download.base) / secs;
+  const left = secs > 5 && speed > 0 ? `, faltan unos ${Math.ceil((size - done) / speed / 60)} min` : "";
   $("bar").value = done / size;
   $("status").textContent = done < size
-    ? `Cargando el modelo: ${Math.round(done / 1e6)} de ${Math.round(size / 1e6)} MB${left}. La descarga es solo la primera vez.`
+    ? `Cargando el modelo: ${Math.round(done / 1e6)} de ${Math.round(size / 1e6)} MB${left}.`
     : "Preparando el modelo…";
 }
 
@@ -162,11 +183,12 @@ function split(audio) {
 
 const clock = s => [s / 3600, s / 60 % 60, s % 60].map(n => String(Math.floor(n)).padStart(2, "0")).join(":");
 const keep = () => { try { localStorage.transcripcion = $("out").value; } catch {} };
+const stored = () => { try { return localStorage.transcripcion || ""; } catch { return ""; } };
 let lock;
 const awake = async () => { lock = await navigator.wakeLock?.request("screen").catch(() => null); };
 const halted = () => { worker?.terminate(); worker = null; };
 const buttons = busy => {
-  $("go").disabled = $("pre").disabled = $("files").disabled = $("model").disabled = busy;
+  $("go").disabled = $("clear").disabled = $("recover").disabled = $("pre").disabled = $("files").disabled = $("model").disabled = busy;
   $("stop").disabled = !busy;
   $("save").disabled = $("copy").disabled = !$("out").value.trim();
 };
@@ -174,16 +196,20 @@ const buttons = busy => {
 $("go").onclick = async () => {
   const files = [...$("files").files];
   if (!files.length) { $("status").textContent = "Primero elegí al menos un audio."; return; }
-  if ($("out").value.trim() && !confirm("Se va a reemplazar la transcripción actual. ¿Seguir?")) return;
+  if (($("out").value.trim() || !$("saved").hidden) && !confirm("Se va a reemplazar la transcripción actual o guardada. ¿Seguir?")) return;
   cancel = false;
-  $("out").value = "";
+  $("out").value = $("summary").textContent = "";
+  $("saved").hidden = true;
   buttons(true);
   awake();
   try {
     if (!worker) newWorker();
     $("status").textContent = "Preparando el modelo…";
-    download = { files: {}, start: 0 };
+    resetDownload();
+    navigator.storage?.persist?.().catch(() => {});
     await ask({ type: "load", model: $("model").value });
+    const started = Date.now(), model = $("model").selectedOptions[0].text;
+    let seconds = 0;
     for (const [n, file] of files.entries()) {
       if (cancel) break;
       $("status").textContent = `Leyendo ${file.name}…`;
@@ -192,6 +218,7 @@ $("go").onclick = async () => {
       if (cancel) break;
       $("out").value += `${n ? "\n" : ""}=== ${file.name} ===\n`;
       keep();
+      seconds += audio.length / RATE;
       const parts = split(audio);
       for (const [i, [a, b]] of parts.entries()) {
         if (cancel) break;
@@ -199,7 +226,7 @@ $("go").onclick = async () => {
         const piece = audio.slice(a, b);
         // Whisper inventa texto sobre silencio: esos tramos se saltean.
         if (piece.some(v => Math.abs(v) > 0.01)) {
-          const { text } = await ask({ type: "audio", audio: piece }, [piece.buffer]);
+          const { text } = await ask({ type: "audio", audio: piece, ngram: NGRAM }, [piece.buffer]);
           if (text) { $("out").value += `[${clock(a / RATE)}] ${text}\n`; keep(); }
         }
         $("bar").value = (i + 1) / parts.length;
@@ -207,6 +234,7 @@ $("go").onclick = async () => {
       }
     }
     $("status").textContent = cancel ? "Detenido. Quedó lo transcripto hasta acá." : "Listo. Revisá el texto, descargalo y andá a generar la minuta.";
+    if (!cancel) $("summary").textContent = `Audio: ${clock(seconds)}. Transcripción: ${clock((Date.now() - started) / 1000)}. Modelo: ${model}${NGRAM ? "" : ", sin bloqueo de repeticiones"}.`;
   } catch (e) {
     $("status").textContent = cancel ? "Detenido. Quedó lo transcripto hasta acá." : "Error: " + e.message;
     halted();
@@ -222,7 +250,8 @@ $("pre").onclick = async () => {
   try {
     if (!worker) newWorker();
     $("status").textContent = "Preparando el modelo…";
-    download = { files: {}, start: 0 };
+    resetDownload();
+    navigator.storage?.persist?.().catch(() => {});
     await ask({ type: "load", model: $("model").value });
     $("bar").value = 1;
     $("status").textContent = "Modelo listo. Queda guardado en este navegador para las próximas veces.";
@@ -235,7 +264,15 @@ $("pre").onclick = async () => {
 };
 
 $("stop").onclick = () => { cancel = true; halted(); pending?.reject(new Error("Detenido")); };
-$("out").oninput = () => { keep(); $("save").disabled = $("copy").disabled = !$("out").value.trim(); };
+$("out").oninput = () => { if ($("saved").hidden) keep(); $("save").disabled = $("copy").disabled = !$("out").value.trim(); };
+$("recover").onclick = () => { $("out").value = stored(); $("saved").hidden = true; buttons(false); };
+$("clear").onclick = () => {
+  if (!confirm("Se va a borrar la transcripción de la pantalla y la guardada. ¿Seguir?")) return;
+  $("out").value = $("summary").textContent = "";
+  try { localStorage.removeItem("transcripcion"); } catch {}
+  $("saved").hidden = true;
+  buttons(false);
+};
 $("copy").onclick = () => navigator.clipboard.writeText($("out").value).then(() => $("status").textContent = "Copiado.");
 $("save").onclick = () => {
   const a = document.createElement("a");
@@ -248,7 +285,7 @@ $("save").onclick = () => {
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && !$("stop").disabled) awake(); });
 // En celular, el modelo chico evita que la pestaña se quede sin memoria.
 if (matchMedia("(pointer: coarse)").matches) $("model").value = "onnx-community/whisper-base";
-try { $("out").value = localStorage.transcripcion || ""; } catch {}
+$("saved").hidden = !stored().trim();
 buttons(false);
 addEventListener("beforeunload", e => { if ($("out").value.trim()) e.preventDefault(); });
 </script>
